@@ -15,6 +15,7 @@ env:
   VCPKG_ROOT: "${{github.workspace}}/dependencies/vcpkg"
   VCPKG_BINARY_SOURCES: "clear;nuget,GitHub,readwrite"
   VCPKG_FORCE_DOWNLOADED_BINARIES: true
+  FRACTAL_TEST_BUILD: "1"
 
 jobs:
   deploy:
