@@ -1,0 +1,517 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 75556ed..34689bb 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -42,6 +42,8 @@ add_library(CemuCafe
+   HW/Espresso/Const.h
+   HW/Espresso/Debugger/Debugger.cpp
+   HW/Espresso/Debugger/GuestWatch.cpp
++  HW/Espresso/Debugger/MemSearch.cpp
++  HW/Espresso/Debugger/MemSearch.h
+   HW/Espresso/Debugger/Debugger.h
+   HW/Espresso/Debugger/DebugSymbolStorage.cpp
+   HW/Espresso/Debugger/DebugSymbolStorage.h
+diff --git a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
+index 3d97d54..4665121 100644
+--- a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
++++ b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
+@@ -4,6 +4,8 @@
+ #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+ #include "Common/ExceptionHandler/ExceptionHandler.h"
+ 
++uint32 PPCRecompiler_guestFromHost(uintptr_t hostAddr, uint32& distance);
++
+ #include <mutex>
+ #include <set>
+ #include "config/ActiveSettings.h"
+@@ -52,6 +54,41 @@ namespace GuestWatch
+ 	static uintptr_t s_pageLo = 0, s_pageHi = 0; // host addresses, page aligned
+ 	static std::atomic<bool> s_pagesProtected{false};
+ 	static std::atomic<uint32> s_openCount{0};
++	static std::atomic<bool> s_watchActive{false};
++	static std::thread* s_watchThread = nullptr;
++
++	// writers seen while watching, filled from the fault handler (no allocations there)
++	struct Writer
++	{
++		uint64 hostPc;
++		uint32 addr;
++		uint32 lr;
++		uint32 count;
++	};
++	static Writer s_writers[512];
++	static std::atomic<uint32> s_writerCount{0};
++	static std::atomic_flag s_writerLock = ATOMIC_FLAG_INIT;
++	static std::atomic<uint32> s_hitLogs{0};
++
++	static void NoteWriter(uint64 hostPc, uint32 addr, uint32 lr)
++	{
++		while (s_writerLock.test_and_set(std::memory_order_acquire)) {}
++		const uint32 n = s_writerCount.load();
++		uint32 i = 0;
++		for (; i < n; i++)
++		{
++			if (s_writers[i].hostPc == hostPc && s_writers[i].addr == addr)
++				break;
++		}
++		if (i < n)
++			s_writers[i].count++;
++		else if (n < 512)
++		{
++			s_writers[n] = {hostPc, addr, lr, 1};
++			s_writerCount.store(n + 1);
++		}
++		s_writerLock.clear(std::memory_order_release);
++	}
+ 
+ 	static void ProtectPages(bool on)
+ 	{
+@@ -64,18 +101,19 @@ namespace GuestWatch
+ 		const uintptr_t pageSize = (uintptr_t)sysconf(_SC_PAGESIZE);
+ 		s_pageLo = ((uintptr_t)(memory_base + g_lo)) & ~(pageSize - 1);
+ 		s_pageHi = (((uintptr_t)(memory_base + g_hi)) + pageSize - 1) & ~(pageSize - 1);
+-		std::thread([] {
++		s_watchActive.store(true);
++		s_watchThread = new std::thread([] {
+ 			// the range is mapped once the game's memory is set up; then keep the pages closed
+-			while (!memory_isAddressRangeAccessible(g_lo, g_hi - g_lo))
++			while (s_watchActive.load() && !memory_isAddressRangeAccessible(g_lo, g_hi - g_lo))
+ 				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ 			cemuLog_log(LogType::Force, "GuestWatch: page watch on host {:x}-{:x}", s_pageLo, s_pageHi);
+-			while (true)
++			while (s_watchActive.load())
+ 			{
+ 				if (!s_pagesProtected.load())
+ 					ProtectPages(true);
+ 				std::this_thread::sleep_for(std::chrono::microseconds(500));
+ 			}
+-		}).detach();
++		});
+ 	}
+ 
+ 	static uint64 RegValue(const mcontext_t& mc, uint32 r, bool is64)
+@@ -129,6 +167,8 @@ namespace GuestWatch
+ 		{
+ 			// let it through: open the pages, the helper thread closes them again
+ 			ProtectPages(false);
++			if (guestAddr < g_hi && guestAddr + 8 > g_lo)
++				NoteWriter((uint64)mc.pc, guestAddr, lr);
+ 			if (guestAddr < g_hi && guestAddr + 4 > g_lo && s_openCount.fetch_add(1) < 64)
+ 				cemuLog_log(LogType::Force, "GuestWatch page: undecoded store {:08x} at host pc {:x} to [{:08x}] lr {:08x} thr {:08x}", insn, (uint64)mc.pc, guestAddr, lr, thread);
+ 			return true;
+@@ -136,7 +176,8 @@ namespace GuestWatch
+ 		const uint64 value = RegValue(mc, rt, sizeLog2 == 3);
+ 		ProtectPages(false);
+ 		memcpy((void*)addr, &value, size);
+-		ProtectPages(true);
++		if (s_watchActive.load())
++			ProtectPages(true);
+ 		if (guestAddr < g_hi && guestAddr + size > g_lo)
+ 		{
+ 			uint32 guestValue = 0;
+@@ -144,7 +185,9 @@ namespace GuestWatch
+ 			else if (size == 2) guestValue = _swapEndianU16((uint16)value);
+ 			else if (size == 1) guestValue = (uint8)value;
+ 			else guestValue = _swapEndianU32((uint32)value);
++			NoteWriter((uint64)mc.pc, guestAddr, lr);
+ 			Add(0, lr, thread, guestAddr, size, guestValue, 'J');
++			if (s_hitLogs.fetch_add(1) < 200)
+ 			cemuLog_log(LogType::Force, "GuestWatch page: [{:08x}]={:08x} size {} host pc {:x} lr {:08x} thr {:08x}", guestAddr, guestValue, size, (uint64)mc.pc, lr, thread);
+ 		}
+ 		mc.pc += 4;
+@@ -169,6 +212,50 @@ namespace GuestWatch
+ 			StartPageWatch();
+ 	}
+ 
++	void StopRuntime()
++	{
++		s_watchActive.store(false);
++		if (s_watchThread)
++		{
++			s_watchThread->join();
++			delete s_watchThread;
++			s_watchThread = nullptr;
++		}
++		if (s_pagesProtected.load())
++			ProtectPages(false);
++		g_hi = 0;
++		g_lo = 0;
++	}
++
++	void StartRuntime(uint32 addr, uint32 size)
++	{
++		StopRuntime();
++		{
++			std::lock_guard _l(s_mutex);
++			if (s_ring.empty())
++				s_ring.resize(4096);
++		}
++		s_hitLogs.store(0);
++		s_openCount.store(0);
++		g_lo = addr;
++		g_hi = addr + size;
++		cemuLog_log(LogType::Force, "MemSearch: watching 0x{:08x}-0x{:08x}", g_lo, g_hi);
++		StartPageWatch();
++	}
++
++	void ReportWriters()
++	{
++		const uint32 n = s_writerCount.load();
++		cemuLog_log(LogType::Force, "MemSearch: {} writers", n);
++		for (uint32 i = 0; i < n; i++)
++		{
++			const Writer w = s_writers[i];
++			uint32 distance = 0;
++			const uint32 guest = PPCRecompiler_guestFromHost((uintptr_t)w.hostPc, distance);
++			cemuLog_log(LogType::Force, "MemSearch writer: [{:08x}] guest {:08x} +host {:x} lr {:08x} count {} host pc {:x}", w.addr, guest, distance, w.lr, w.count, w.hostPc);
++		}
++	}
++
+ 	static void FormatEntry(const Entry& e, char* buf, size_t bufSize)
+ 	{
+ 		snprintf(buf, bufSize, "w#%llu %c%u [%08x]=%08x pc %08x lr %08x thr %08x", (unsigned long long)e.seq, e.kind, (uint32)e.size, e.addr, e.value, e.pc, e.lr, e.thread);
+diff --git a/src/Cafe/HW/Espresso/Debugger/GuestWatch.h b/src/Cafe/HW/Espresso/Debugger/GuestWatch.h
+index f1ffa71..d7a1451 100644
+--- a/src/Cafe/HW/Espresso/Debugger/GuestWatch.h
++++ b/src/Cafe/HW/Espresso/Debugger/GuestWatch.h
+@@ -13,6 +13,10 @@ namespace GuestWatch
+ 	extern uint32 g_hi; // exclusive, 0 = off
+ 
+ 	void Init();
++	// memory searcher: watch a range while the game runs, then stop and log the code that wrote to it
++	void StartRuntime(uint32 addr, uint32 size);
++	void StopRuntime();
++	void ReportWriters();
+ 	void Record(PPCInterpreter_t* hCPU, uint32 addr, uint32 size, uint32 value, char kind);
+ 	void RecordHLE(uint32 addr, uint32 size, uint32 value, char kind);
+ 	void DumpToCrashLog();
+diff --git a/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
+new file mode 100644
+index 0000000..acf25f7
+--- /dev/null
++++ b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
+@@ -0,0 +1,177 @@
++#include "Cafe/HW/Espresso/Debugger/MemSearch.h"
++#include "Cafe/HW/Espresso/Debugger/GuestWatch.h"
++#include "config/ActiveSettings.h"
++#include "Cafe/HW/MMU/MMU.h"
++
++#include <cmath>
++#include <fstream>
++#include <mutex>
++
++namespace MemSearch
++{
++	constexpr uint32 kStart = 0x10000000; // game data (MEM2)
++	constexpr uint32 kEnd = 0x50000000;
++	constexpr uint32 kChunk = 0x10000;
++	constexpr size_t kMaxCandidates = 4000000;
++	constexpr float kStep = 40.0f; // a block is about 100 units high
++
++	struct Candidate
++	{
++		uint32 addr;
++		float value;
++	};
++
++	static std::mutex s_mutex;
++	static std::vector<Candidate> s_candidates;
++	static bool s_hasSnapshot = false;
++	static size_t s_watchIndex = 0;
++	static std::string s_status = "Stand on flat ground, then tap Start.";
++
++	static fs::path SnapshotPath()
++	{
++		return ActiveSettings::GetUserDataPath("memsearch.tmp");
++	}
++
++	static bool Plausible(float v)
++	{
++		return std::isfinite(v) && std::fabs(v) < 1000000.0f && (v == 0.0f || std::fabs(v) > 0.001f);
++	}
++
++	static float ReadGuestFloat(const uint8* p)
++	{
++		uint32 raw;
++		memcpy(&raw, p, 4);
++		raw = _swapEndianU32(raw);
++		float v;
++		memcpy(&v, &raw, 4);
++		return v;
++	}
++
++	static bool Matches(int action, float before, float now)
++	{
++		if (!Plausible(before) || !Plausible(now))
++			return false;
++		const float d = now - before;
++		if (action == 1)
++			return d > kStep && d < 5000.0f;
++		if (action == 2)
++			return d < -kStep && d > -5000.0f;
++		return std::fabs(d) < 1.0f;
++	}
++
++	static std::string Start()
++	{
++		std::ofstream file(SnapshotPath(), std::ios::binary | std::ios::trunc);
++		if (!file)
++			return "Could not create the temporary file.";
++		std::vector<uint8> buffer(kChunk);
++		uint32 chunks = 0;
++		for (uint32 addr = kStart; addr < kEnd; addr += kChunk)
++		{
++			if (!memory_isAddressRangeAccessible(addr, kChunk))
++				continue;
++			memcpy(buffer.data(), memory_getPointerFromVirtualOffset(addr), kChunk);
++			if (std::all_of(buffer.begin(), buffer.end(), [](uint8 b) { return b == 0; }))
++				continue;
++			file.write((const char*)&addr, 4);
++			file.write((const char*)buffer.data(), kChunk);
++			chunks++;
++		}
++		file.close();
++		if (!file || chunks == 0)
++			return "Snapshot failed. Free about 1 GB of storage and try again.";
++		s_candidates.clear();
++		s_hasSnapshot = true;
++		return fmt::format("Saved {} MB. Now climb onto a block, stand still, tap Higher.", chunks / 16);
++	}
++
++	static std::string FirstFilter(int action)
++	{
++		if (action == 3)
++			return "First go higher or lower.";
++		std::ifstream file(SnapshotPath(), std::ios::binary);
++		if (!file)
++			return "Tap Start first.";
++		std::vector<uint8> buffer(kChunk);
++		uint32 addr = 0;
++		s_candidates.clear();
++		while (file.read((char*)&addr, 4) && file.read((char*)buffer.data(), kChunk))
++		{
++			if (!memory_isAddressRangeAccessible(addr, kChunk))
++				continue;
++			const uint8* now = memory_getPointerFromVirtualOffset(addr);
++			for (uint32 off = 0; off < kChunk && s_candidates.size() < kMaxCandidates; off += 4)
++			{
++				const float after = ReadGuestFloat(now + off);
++				if (Matches(action, ReadGuestFloat(buffer.data() + off), after))
++					s_candidates.push_back({addr + off, after});
++			}
++		}
++		file.close();
++		std::error_code ec;
++		fs::remove(SnapshotPath(), ec);
++		s_hasSnapshot = false;
++		return fmt::format("{} places left.", s_candidates.size());
++	}
++
++	static std::string Filter(int action)
++	{
++		if (s_hasSnapshot)
++			return FirstFilter(action);
++		if (s_candidates.empty())
++			return "Nothing to search. Tap Start.";
++		std::vector<Candidate> kept;
++		for (const Candidate& c : s_candidates)
++		{
++			if (!memory_isAddressRangeAccessible(c.addr, 4))
++				continue;
++			const float now = ReadGuestFloat(memory_getPointerFromVirtualOffset(c.addr));
++			if (Matches(action, c.value, now))
++				kept.push_back({c.addr, now});
++		}
++		s_candidates.swap(kept);
++		s_watchIndex = 0;
++		return fmt::format("{} places left.", s_candidates.size());
++	}
++
++	static std::string WatchNext()
++	{
++		if (s_candidates.empty())
++			return "Search first.";
++		const size_t index = s_watchIndex++ % s_candidates.size();
++		const uint32 addr = s_candidates[index].addr;
++		cemuLog_log(LogType::Force, "MemSearch: candidate {}/{} at {:08x} value {}", index + 1, s_candidates.size(), addr, s_candidates[index].value);
++		// 4 bytes before as well, a paired store of x and y starts there
++		GuestWatch::StartRuntime(addr - 4, 8);
++		return fmt::format("Watching {} of {}. Resume, walk and jump for 5 seconds.", index + 1, s_candidates.size());
++	}
++
++	static std::string Report()
++	{
++		GuestWatch::StopRuntime();
++		cemuLog_log(LogType::Force, "MemSearch: {} candidates left", s_candidates.size());
++		for (size_t i = 0; i < s_candidates.size() && i < 40; i++)
++			cemuLog_log(LogType::Force, "MemSearch candidate: {:08x} = {}", s_candidates[i].addr, s_candidates[i].value);
++		GuestWatch::ReportWriters();
++		return "Report written. Exit the game and send the debug report.";
++	}
++
++	std::string Run(int action)
++	{
++		std::lock_guard _l(s_mutex);
++		if (action == 0)
++		{
++			GuestWatch::StopRuntime();
++			s_status = Start();
++		}
++		else if (action >= 1 && action <= 3)
++			s_status = Filter(action);
++		else if (action == 4)
++			s_status = WatchNext();
++		else if (action == 5)
++			s_status = Report();
++		if (action != 6)
++			cemuLog_log(LogType::Force, "MemSearch: {}", s_status);
++		return s_status;
++	}
++} // namespace MemSearch
+diff --git a/src/Cafe/HW/Espresso/Debugger/MemSearch.h b/src/Cafe/HW/Espresso/Debugger/MemSearch.h
+new file mode 100644
+index 0000000..a75b597
+--- /dev/null
++++ b/src/Cafe/HW/Espresso/Debugger/MemSearch.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <string>
++
++// Finds where a float value (Mario's height) is stored by comparing memory snapshots, then watches it
++namespace MemSearch
++{
++	// 0 start, 1 went higher, 2 went lower, 3 same height, 4 watch next address, 5 stop and report, 6 status
++	std::string Run(int action);
++}
+diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+index 65a8724..bb7b150 100644
+--- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
++++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+@@ -641,6 +641,35 @@ void PPCRecompiler_allocateRange(uint32 startAddress, uint32 size)
+ 	}
+ }
+ 
++// memory searcher: guest address of the closest recompiled entry point at or before a host code address, 0 if none
++uint32 PPCRecompiler_guestFromHost(uintptr_t hostAddr, uint32& distance)
++{
++	uint32 best = 0;
++	uintptr_t bestDistance = 0x10000;
++	if (ppcRecompilerInstanceData == nullptr)
++		return 0;
++	for (uint32 block = 0; block < PPCRecompiler_GetNumAddressSpaceBlocks(); block++)
++	{
++		if (!ppcRecompiler_reservedBlockMask[block])
++			continue;
++		const uint32 first = block * (PPC_REC_ALLOC_BLOCK_SIZE / 4);
++		for (uint32 i = first; i < first + PPC_REC_ALLOC_BLOCK_SIZE / 4; i++)
++		{
++			const auto entry = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[i];
++			if (entry == PPCRecompiler_leaveRecompilerCode_unvisited || entry == PPCRecompiler_leaveRecompilerCode_visited)
++				continue;
++			const uintptr_t e = (uintptr_t)entry;
++			if (e <= hostAddr && hostAddr - e < bestDistance)
++			{
++				bestDistance = hostAddr - e;
++				best = i * 4;
++			}
++		}
++	}
++	distance = best ? (uint32)bestDistance : 0;
++	return best;
++}
++
+ extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
+ {
+ 	if (ppcRecompilerInstanceData == nullptr)
+diff --git a/src/android/app/src/main/cpp/NativeEmulation.cpp b/src/android/app/src/main/cpp/NativeEmulation.cpp
+index 91563ab..14fffec 100644
+--- a/src/android/app/src/main/cpp/NativeEmulation.cpp
++++ b/src/android/app/src/main/cpp/NativeEmulation.cpp
+@@ -1,3 +1,4 @@
++#include "Cafe/HW/Espresso/Debugger/MemSearch.h"
+ #include "AndroidFilesystemCallbacks.h"
+ #include "AndroidInputHelpers.h"
+ #include "Cafe/CafeSystem.h"
+@@ -469,6 +470,12 @@ Java_dev_dfd_fractal_nativeinterface_NativeEmulation_prepareTitle([[maybe_unused
+ 	return SUCCESSFUL;
+ }
+ 
++extern "C" [[maybe_unused]] JNIEXPORT jstring JNICALL
++Java_dev_dfd_fractal_nativeinterface_NativeEmulation_memSearch(JNIEnv* env, [[maybe_unused]] jclass clazz, jint action)
++{
++	return env->NewStringUTF(MemSearch::Run(action).c_str());
++}
++
+ extern "C" [[maybe_unused]] JNIEXPORT void JNICALL
+ Java_dev_dfd_fractal_nativeinterface_NativeEmulation_launchTitle([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
+ {
+diff --git a/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt b/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
+index 6f02cb9..142aa73 100644
+--- a/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
++++ b/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
+@@ -11,6 +11,9 @@ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.runtime.rememberCoroutineScope
+ import kotlinx.coroutines.launch
++import dev.dfd.fractal.nativeinterface.NativeEmulation
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.Dispatchers
+ import dev.dfd.fractal.nativeinterface.NativeFrameGen.LosslessDllStatus
+ import dev.dfd.fractal.common.framegen.installLosslessDll
+ import dev.dfd.fractal.common.framegen.losslessDllStatusToString
+@@ -347,6 +350,8 @@ fun EmulationMenuContent(
+ 
+         FrameGenMenuSection(isOpen, onRestartGame = actions::restartGame)
+ 
++        MemSearchMenuSection(isOpen)
++
+         MenuSection(tr("Audio"))
+         var mixPadAudioMode by remember(isOpen) { mutableIntStateOf(NativeSettings.getMixPadAudioToTvMode()) }
+         MenuChoiceRow(
+@@ -553,6 +558,32 @@ private const val HUD_SIZE_STEPS = 14
+ /** 0% to 100% in steps of 5. */
+ private const val HUD_OPACITY_STEPS = 19
+ 
++/** Temporary tool: finds where Mario's height is stored and which game code writes it. */
++@Composable
++private fun MemSearchMenuSection(isOpen: Boolean) {
++    val scope = rememberCoroutineScope()
++    var status by remember { mutableStateOf("") }
++    var busy by remember { mutableStateOf(false) }
++    fun run(action: Int) {
++        if (busy) return
++        busy = true
++        status = "Working..."
++        scope.launch {
++            status = withContext(Dispatchers.IO) { NativeEmulation.memSearch(action) }
++            busy = false
++        }
++    }
++    LaunchedEffect(isOpen) {
++        if (isOpen && !busy) status = withContext(Dispatchers.IO) { NativeEmulation.memSearch(6) }
++    }
++
++    MenuSection("Memory searcher")
++    MenuHint(status)
++    listOf("Start", "Higher", "Lower", "Same height", "Watch next", "Stop and report").forEachIndexed { index, label ->
++        MenuActionRow(icon = FractalIcons.Layers, title = label, onClick = { run(index) }, enabled = !busy)
++    }
++}
++
+ /** SmartFramePacer, Dynamic Resolution (DRS), and ZeroFG v1.3 / Lossless Scaling. Changes apply live. */
+ @Composable
+ private fun FrameGenMenuSection(isOpen: Boolean, onRestartGame: () -> Unit) {
+diff --git a/src/android/app/src/main/java/dev/dfd/fractal/nativeinterface/NativeEmulation.kt b/src/android/app/src/main/java/dev/dfd/fractal/nativeinterface/NativeEmulation.kt
+index 63e86b7..ba17b91 100644
+--- a/src/android/app/src/main/java/dev/dfd/fractal/nativeinterface/NativeEmulation.kt
++++ b/src/android/app/src/main/java/dev/dfd/fractal/nativeinterface/NativeEmulation.kt
+@@ -3,6 +3,9 @@ package dev.dfd.fractal.nativeinterface
+ import android.view.Surface
+ 
+ object NativeEmulation {
++    @JvmStatic
++    external fun memSearch(action: Int): String
++
+     @JvmStatic
+     external fun initializeEmulation()
+ 
