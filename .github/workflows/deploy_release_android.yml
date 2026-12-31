@@ -28,6 +28,8 @@ jobs:
         with:
           submodules: "recursive"
           fetch-depth: 0
+      - name: Apply patch
+        run: git apply memsearch.patch
 
       - name: Install system dependencies
         run: |
