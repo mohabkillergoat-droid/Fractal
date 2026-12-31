@@ -12,10 +12,10 @@ index 75556ed..34689bb 100644
    HW/Espresso/Debugger/DebugSymbolStorage.cpp
    HW/Espresso/Debugger/DebugSymbolStorage.h
 diff --git a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
-index 3d97d54..4665121 100644
+index 3d97d54..55addf2 100644
 --- a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
 +++ b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
-@@ -4,6 +4,8 @@
+@@ -4,10 +4,13 @@
  #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
  #include "Common/ExceptionHandler/ExceptionHandler.h"
  
@@ -24,7 +24,12 @@ index 3d97d54..4665121 100644
  #include <mutex>
  #include <set>
  #include "config/ActiveSettings.h"
-@@ -52,6 +54,41 @@ namespace GuestWatch
+ 
++#include <dlfcn.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <ucontext.h>
+@@ -52,6 +55,41 @@ namespace GuestWatch
  	static uintptr_t s_pageLo = 0, s_pageHi = 0; // host addresses, page aligned
  	static std::atomic<bool> s_pagesProtected{false};
  	static std::atomic<uint32> s_openCount{0};
@@ -66,7 +71,7 @@ index 3d97d54..4665121 100644
  
  	static void ProtectPages(bool on)
  	{
-@@ -64,18 +101,19 @@ namespace GuestWatch
+@@ -64,18 +102,19 @@ namespace GuestWatch
  		const uintptr_t pageSize = (uintptr_t)sysconf(_SC_PAGESIZE);
  		s_pageLo = ((uintptr_t)(memory_base + g_lo)) & ~(pageSize - 1);
  		s_pageHi = (((uintptr_t)(memory_base + g_hi)) + pageSize - 1) & ~(pageSize - 1);
@@ -90,7 +95,7 @@ index 3d97d54..4665121 100644
  	}
  
  	static uint64 RegValue(const mcontext_t& mc, uint32 r, bool is64)
-@@ -129,6 +167,8 @@ namespace GuestWatch
+@@ -129,6 +168,8 @@ namespace GuestWatch
  		{
  			// let it through: open the pages, the helper thread closes them again
  			ProtectPages(false);
@@ -99,7 +104,7 @@ index 3d97d54..4665121 100644
  			if (guestAddr < g_hi && guestAddr + 4 > g_lo && s_openCount.fetch_add(1) < 64)
  				cemuLog_log(LogType::Force, "GuestWatch page: undecoded store {:08x} at host pc {:x} to [{:08x}] lr {:08x} thr {:08x}", insn, (uint64)mc.pc, guestAddr, lr, thread);
  			return true;
-@@ -136,7 +176,8 @@ namespace GuestWatch
+@@ -136,7 +177,8 @@ namespace GuestWatch
  		const uint64 value = RegValue(mc, rt, sizeLog2 == 3);
  		ProtectPages(false);
  		memcpy((void*)addr, &value, size);
@@ -109,7 +114,7 @@ index 3d97d54..4665121 100644
  		if (guestAddr < g_hi && guestAddr + size > g_lo)
  		{
  			uint32 guestValue = 0;
-@@ -144,7 +185,9 @@ namespace GuestWatch
+@@ -144,7 +186,9 @@ namespace GuestWatch
  			else if (size == 2) guestValue = _swapEndianU16((uint16)value);
  			else if (size == 1) guestValue = (uint8)value;
  			else guestValue = _swapEndianU32((uint32)value);
@@ -119,7 +124,7 @@ index 3d97d54..4665121 100644
  			cemuLog_log(LogType::Force, "GuestWatch page: [{:08x}]={:08x} size {} host pc {:x} lr {:08x} thr {:08x}", guestAddr, guestValue, size, (uint64)mc.pc, lr, thread);
  		}
  		mc.pc += 4;
-@@ -169,6 +212,50 @@ namespace GuestWatch
+@@ -169,6 +213,65 @@ namespace GuestWatch
  			StartPageWatch();
  	}
  
@@ -164,6 +169,21 @@ index 3d97d54..4665121 100644
 +			uint32 distance = 0;
 +			const uint32 guest = PPCRecompiler_guestFromHost((uintptr_t)w.hostPc, distance);
 +			cemuLog_log(LogType::Force, "MemSearch writer: [{:08x}] guest {:08x} +host {:x} lr {:08x} count {} host pc {:x}", w.addr, guest, distance, w.lr, w.count, w.hostPc);
++			if (guest)
++			{
++				// the host instructions around the store, to find the matching game instruction
++				const uint32* code = (const uint32*)(uintptr_t)w.hostPc;
++				std::string words;
++				for (sint32 k = -(sint32)std::min<uint32>(distance / 4, 24); k <= 0; k++)
++					words += fmt::format("{:08x} ", code[k]);
++				cemuLog_log(LogType::Force, "MemSearch code: {}", words);
++			}
++			else
++			{
++				Dl_info info{};
++				if (dladdr((void*)(uintptr_t)w.hostPc, &info) && info.dli_fname)
++					cemuLog_log(LogType::Force, "MemSearch native: {} +{:x} {}", info.dli_fname, (uint64)w.hostPc - (uint64)info.dli_fbase, info.dli_sname ? info.dli_sname : "?");
++			}
 +		}
 +	}
 +
@@ -187,10 +207,10 @@ index f1ffa71..d7a1451 100644
  	void DumpToCrashLog();
 diff --git a/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
 new file mode 100644
-index 0000000..acf25f7
+index 0000000..847179f
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,185 @@
 +#include "Cafe/HW/Espresso/Debugger/MemSearch.h"
 +#include "Cafe/HW/Espresso/Debugger/GuestWatch.h"
 +#include "config/ActiveSettings.h"
@@ -252,6 +272,13 @@ index 0000000..acf25f7
 +		return std::fabs(d) < 1.0f;
 +	}
 +
++	// world coordinates are large numbers, so watch those first
++	static void SortCandidates()
++	{
++		std::stable_partition(s_candidates.begin(), s_candidates.end(), [](const Candidate& c) { return std::fabs(c.value) > 100.0f; });
++		s_watchIndex = 0;
++	}
++
 +	static std::string Start()
 +	{
 +		std::ofstream file(SnapshotPath(), std::ios::binary | std::ios::trunc);
@@ -304,6 +331,7 @@ index 0000000..acf25f7
 +		std::error_code ec;
 +		fs::remove(SnapshotPath(), ec);
 +		s_hasSnapshot = false;
++		SortCandidates();
 +		return fmt::format("{} places left.", s_candidates.size());
 +	}
 +
@@ -323,7 +351,7 @@ index 0000000..acf25f7
 +				kept.push_back({c.addr, now});
 +		}
 +		s_candidates.swap(kept);
-+		s_watchIndex = 0;
++		SortCandidates();
 +		return fmt::format("{} places left.", s_candidates.size());
 +	}
 +
@@ -384,45 +412,56 @@ index 0000000..a75b597
 +	std::string Run(int action);
 +}
 diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-index 65a8724..bb7b150 100644
+index 65a8724..c0f05db 100644
 --- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
 +++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
-@@ -641,6 +641,35 @@ void PPCRecompiler_allocateRange(uint32 startAddress, uint32 size)
- 	}
- }
+@@ -52,6 +52,38 @@ struct
+ }s_ppcRecompilerState;
  
-+// memory searcher: guest address of the closest recompiled entry point at or before a host code address, 0 if none
-+uint32 PPCRecompiler_guestFromHost(uintptr_t hostAddr, uint32& distance)
+ void ATTR_MS_ABI (*PPCRecompiler_enterRecompilerCode)(uint64 codeMem, uint64 ppcInterpreterInstance);
++// memory searcher: remembers where every compiled function went, so a host code address can be named
++struct CompiledRange
 +{
-+	uint32 best = 0;
-+	uintptr_t bestDistance = 0x10000;
-+	if (ppcRecompilerInstanceData == nullptr)
-+		return 0;
-+	for (uint32 block = 0; block < PPCRecompiler_GetNumAddressSpaceBlocks(); block++)
-+	{
-+		if (!ppcRecompiler_reservedBlockMask[block])
-+			continue;
-+		const uint32 first = block * (PPC_REC_ALLOC_BLOCK_SIZE / 4);
-+		for (uint32 i = first; i < first + PPC_REC_ALLOC_BLOCK_SIZE / 4; i++)
-+		{
-+			const auto entry = ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[i];
-+			if (entry == PPCRecompiler_leaveRecompilerCode_unvisited || entry == PPCRecompiler_leaveRecompilerCode_visited)
-+				continue;
-+			const uintptr_t e = (uintptr_t)entry;
-+			if (e <= hostAddr && hostAddr - e < bestDistance)
-+			{
-+				bestDistance = hostAddr - e;
-+				best = i * 4;
-+			}
-+		}
-+	}
-+	distance = best ? (uint32)bestDistance : 0;
-+	return best;
++	uintptr_t host;
++	uint32 size;
++	uint32 guest;
++};
++static std::mutex s_compiledMutex;
++static std::vector<CompiledRange> s_compiled;
++
++static void PPCRecompiler_noteCompiled(uintptr_t host, uint32 size, uint32 guest)
++{
++	std::lock_guard _l(s_compiledMutex);
++	s_compiled.push_back({host, size, guest});
 +}
 +
- extern "C" DLLEXPORT uintptr_t* PPCRecompiler_getJumpTableBase()
- {
- 	if (ppcRecompilerInstanceData == nullptr)
++// guest address of the compiled function containing hostAddr (0 if none), offset = host bytes into it
++uint32 PPCRecompiler_guestFromHost(uintptr_t hostAddr, uint32& offset)
++{
++	std::lock_guard _l(s_compiledMutex);
++	for (auto it = s_compiled.rbegin(); it != s_compiled.rend(); ++it) // newest first
++	{
++		if (hostAddr >= it->host && hostAddr - it->host < it->size)
++		{
++			offset = (uint32)(hostAddr - it->host);
++			return it->guest;
++		}
++	}
++	offset = 0;
++	return 0;
++}
++
+ void ATTR_MS_ABI (*PPCRecompiler_leaveRecompilerCode_visited)();
+ void ATTR_MS_ABI (*PPCRecompiler_leaveRecompilerCode_unvisited)();
+ 
+@@ -342,6 +374,7 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
+ 		}
+ 	}
+ 
++	PPCRecompiler_noteCompiled((uintptr_t)ppcRecFunc->x86Code, (uint32)ppcRecFunc->x86Size, ppcRecFunc->ppcAddress);
+ 	PerfLog::JitFunction(ppcRecFunc->ppcAddress, ppcRecFunc->ppcSize, ppcRecFunc->x86Code, (uint32)ppcRecFunc->x86Size);
+ 
+ 	// collect list of PPC-->x64 entry points
 diff --git a/src/android/app/src/main/cpp/NativeEmulation.cpp b/src/android/app/src/main/cpp/NativeEmulation.cpp
 index 91563ab..14fffec 100644
 --- a/src/android/app/src/main/cpp/NativeEmulation.cpp
