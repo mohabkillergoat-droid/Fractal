@@ -12,7 +12,7 @@ index 75556ed..34689bb 100644
    HW/Espresso/Debugger/DebugSymbolStorage.cpp
    HW/Espresso/Debugger/DebugSymbolStorage.h
 diff --git a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
-index 3d97d54..55addf2 100644
+index 3d97d54..f19773c 100644
 --- a/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
 +++ b/src/Cafe/HW/Espresso/Debugger/GuestWatch.cpp
 @@ -4,10 +4,13 @@
@@ -29,7 +29,7 @@ index 3d97d54..55addf2 100644
  #include <signal.h>
  #include <sys/mman.h>
  #include <ucontext.h>
-@@ -52,6 +55,41 @@ namespace GuestWatch
+@@ -52,6 +55,52 @@ namespace GuestWatch
  	static uintptr_t s_pageLo = 0, s_pageHi = 0; // host addresses, page aligned
  	static std::atomic<bool> s_pagesProtected{false};
  	static std::atomic<uint32> s_openCount{0};
@@ -68,14 +68,33 @@ index 3d97d54..55addf2 100644
 +		}
 +		s_writerLock.clear(std::memory_order_release);
 +	}
++
++	// held while the watched pages are opened, written and closed, so no other thread can close them in between
++	static std::atomic_flag s_pageLock = ATOMIC_FLAG_INIT;
++	struct PageLock
++	{
++		PageLock() { while (s_pageLock.test_and_set(std::memory_order_acquire)) {} }
++		~PageLock() { s_pageLock.clear(std::memory_order_release); }
++	};
++	// pages watched earlier, a fault taken just before a watch moved can still arrive for them
++	static uintptr_t s_oldPages[64] = {};
++	static uint32 s_oldPageCount = 0;
  
  	static void ProtectPages(bool on)
  	{
-@@ -64,18 +102,19 @@ namespace GuestWatch
+@@ -62,20 +111,28 @@ namespace GuestWatch
+ 	static void StartPageWatch()
+ 	{
  		const uintptr_t pageSize = (uintptr_t)sysconf(_SC_PAGESIZE);
- 		s_pageLo = ((uintptr_t)(memory_base + g_lo)) & ~(pageSize - 1);
- 		s_pageHi = (((uintptr_t)(memory_base + g_hi)) + pageSize - 1) & ~(pageSize - 1);
+-		s_pageLo = ((uintptr_t)(memory_base + g_lo)) & ~(pageSize - 1);
+-		s_pageHi = (((uintptr_t)(memory_base + g_hi)) + pageSize - 1) & ~(pageSize - 1);
 -		std::thread([] {
++		{
++			PageLock lock;
++			s_pageLo = ((uintptr_t)(memory_base + g_lo)) & ~(pageSize - 1);
++			s_pageHi = (((uintptr_t)(memory_base + g_hi)) + pageSize - 1) & ~(pageSize - 1);
++			s_oldPages[s_oldPageCount++ % 64] = s_pageLo;
++		}
 +		s_watchActive.store(true);
 +		s_watchThread = new std::thread([] {
  			// the range is mapped once the game's memory is set up; then keep the pages closed
@@ -86,8 +105,13 @@ index 3d97d54..55addf2 100644
 -			while (true)
 +			while (s_watchActive.load())
  			{
- 				if (!s_pagesProtected.load())
- 					ProtectPages(true);
+-				if (!s_pagesProtected.load())
+-					ProtectPages(true);
++				{
++					PageLock lock;
++					if (!s_pagesProtected.load() && s_watchActive.load())
++						ProtectPages(true);
++				}
  				std::this_thread::sleep_for(std::chrono::microseconds(500));
  			}
 -		}).detach();
@@ -95,36 +119,65 @@ index 3d97d54..55addf2 100644
  	}
  
  	static uint64 RegValue(const mcontext_t& mc, uint32 r, bool is64)
-@@ -129,6 +168,8 @@ namespace GuestWatch
+@@ -91,7 +148,16 @@ namespace GuestWatch
+ 			return false;
+ 		const uintptr_t fa = (uintptr_t)faultAddr;
+ 		if (fa < s_pageLo || fa >= s_pageHi)
++		{
++			// an earlier watch: its pages are writable again, run the instruction once more
++			PageLock lock;
++			for (uint32 i = 0; i < s_oldPageCount && i < 64; i++)
++			{
++				if (fa >= s_oldPages[i] && fa < s_oldPages[i] + (uintptr_t)sysconf(_SC_PAGESIZE))
++					return true;
++			}
+ 			return false;
++		}
+ 		ucontext_t* uc = (ucontext_t*)context;
+ 		mcontext_t& mc = uc->uc_mcontext;
+ 		const uint32 insn = *(uint32*)mc.pc;
+@@ -128,15 +194,24 @@ namespace GuestWatch
+ 		if (!decoded || addr != fa)
  		{
  			// let it through: open the pages, the helper thread closes them again
- 			ProtectPages(false);
+-			ProtectPages(false);
++			{
++				PageLock lock;
++				ProtectPages(false);
++			}
 +			if (guestAddr < g_hi && guestAddr + 8 > g_lo)
 +				NoteWriter((uint64)mc.pc, guestAddr, lr);
  			if (guestAddr < g_hi && guestAddr + 4 > g_lo && s_openCount.fetch_add(1) < 64)
  				cemuLog_log(LogType::Force, "GuestWatch page: undecoded store {:08x} at host pc {:x} to [{:08x}] lr {:08x} thr {:08x}", insn, (uint64)mc.pc, guestAddr, lr, thread);
  			return true;
-@@ -136,7 +177,8 @@ namespace GuestWatch
+ 		}
  		const uint64 value = RegValue(mc, rt, sizeLog2 == 3);
- 		ProtectPages(false);
- 		memcpy((void*)addr, &value, size);
+-		ProtectPages(false);
+-		memcpy((void*)addr, &value, size);
 -		ProtectPages(true);
-+		if (s_watchActive.load())
-+			ProtectPages(true);
++		{
++			PageLock lock;
++			ProtectPages(false);
++			memcpy((void*)addr, &value, size);
++			if (s_watchActive.load())
++				ProtectPages(true);
++		}
  		if (guestAddr < g_hi && guestAddr + size > g_lo)
  		{
  			uint32 guestValue = 0;
-@@ -144,7 +186,9 @@ namespace GuestWatch
+@@ -144,8 +219,10 @@ namespace GuestWatch
  			else if (size == 2) guestValue = _swapEndianU16((uint16)value);
  			else if (size == 1) guestValue = (uint8)value;
  			else guestValue = _swapEndianU32((uint32)value);
 +			NoteWriter((uint64)mc.pc, guestAddr, lr);
  			Add(0, lr, thread, guestAddr, size, guestValue, 'J');
-+			if (s_hitLogs.fetch_add(1) < 200)
- 			cemuLog_log(LogType::Force, "GuestWatch page: [{:08x}]={:08x} size {} host pc {:x} lr {:08x} thr {:08x}", guestAddr, guestValue, size, (uint64)mc.pc, lr, thread);
+-			cemuLog_log(LogType::Force, "GuestWatch page: [{:08x}]={:08x} size {} host pc {:x} lr {:08x} thr {:08x}", guestAddr, guestValue, size, (uint64)mc.pc, lr, thread);
++			if (s_hitLogs.fetch_add(1) < 6)
++				cemuLog_log(LogType::Force, "GuestWatch page: [{:08x}]={:08x} size {} host pc {:x} lr {:08x} thr {:08x}", guestAddr, guestValue, size, (uint64)mc.pc, lr, thread);
  		}
  		mc.pc += 4;
-@@ -169,6 +213,65 @@ namespace GuestWatch
+ 		return true;
+@@ -169,6 +246,68 @@ namespace GuestWatch
  			StartPageWatch();
  	}
  
@@ -137,8 +190,11 @@ index 3d97d54..55addf2 100644
 +			delete s_watchThread;
 +			s_watchThread = nullptr;
 +		}
-+		if (s_pagesProtected.load())
-+			ProtectPages(false);
++		{
++			PageLock lock;
++			if (s_pageHi != 0)
++				ProtectPages(false);
++		}
 +		g_hi = 0;
 +		g_lo = 0;
 +	}
@@ -207,10 +263,12 @@ index f1ffa71..d7a1451 100644
  	void DumpToCrashLog();
 diff --git a/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
 new file mode 100644
-index 0000000..847179f
+index 0000000..abef8a0
 --- /dev/null
 +++ b/src/Cafe/HW/Espresso/Debugger/MemSearch.cpp
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,221 @@
++#include <atomic>
++#include <thread>
 +#include "Cafe/HW/Espresso/Debugger/MemSearch.h"
 +#include "Cafe/HW/Espresso/Debugger/GuestWatch.h"
 +#include "config/ActiveSettings.h"
@@ -355,20 +413,49 @@ index 0000000..847179f
 +		return fmt::format("{} places left.", s_candidates.size());
 +	}
 +
-+	static std::string WatchNext()
++	// raised to end a running watch round
++	static std::atomic<uint32> s_watchRound{0};
++
++	// s_mutex held
++	static void WatchOne(size_t index)
 +	{
-+		if (s_candidates.empty())
-+			return "Search first.";
-+		const size_t index = s_watchIndex++ % s_candidates.size();
 +		const uint32 addr = s_candidates[index].addr;
 +		cemuLog_log(LogType::Force, "MemSearch: candidate {}/{} at {:08x} value {}", index + 1, s_candidates.size(), addr, s_candidates[index].value);
 +		// 4 bytes before as well, a paired store of x and y starts there
 +		GuestWatch::StartRuntime(addr - 4, 8);
-+		return fmt::format("Watching {} of {}. Resume, walk and jump for 5 seconds.", index + 1, s_candidates.size());
++	}
++
++	// watches the places one after the other, 2 seconds each
++	static std::string WatchAll()
++	{
++		if (s_candidates.empty())
++			return "Search first.";
++		const size_t count = std::min<size_t>(s_candidates.size(), 30);
++		const uint32 round = ++s_watchRound;
++		WatchOne(0);
++		std::thread([round, count] {
++			for (size_t i = 1; i <= count; i++)
++			{
++				std::this_thread::sleep_for(std::chrono::seconds(2));
++				std::lock_guard _l(s_mutex);
++				if (s_watchRound.load() != round)
++					return;
++				if (i < count)
++					WatchOne(i);
++				else
++				{
++					GuestWatch::StopRuntime();
++					s_status = "Watching done. Tap Stop and report.";
++					cemuLog_log(LogType::Force, "MemSearch: {}", s_status);
++				}
++			}
++		}).detach();
++		return fmt::format("Watching {} places. Resume, run and jump for {} seconds.", count, count * 2);
 +	}
 +
 +	static std::string Report()
 +	{
++		++s_watchRound;
 +		GuestWatch::StopRuntime();
 +		cemuLog_log(LogType::Force, "MemSearch: {} candidates left", s_candidates.size());
 +		for (size_t i = 0; i < s_candidates.size() && i < 40; i++)
@@ -382,13 +469,18 @@ index 0000000..847179f
 +		std::lock_guard _l(s_mutex);
 +		if (action == 0)
 +		{
++			++s_watchRound;
 +			GuestWatch::StopRuntime();
 +			s_status = Start();
 +		}
 +		else if (action >= 1 && action <= 3)
++		{
++			++s_watchRound; // the list is about to change
++			GuestWatch::StopRuntime();
 +			s_status = Filter(action);
++		}
 +		else if (action == 4)
-+			s_status = WatchNext();
++			s_status = WatchAll();
 +		else if (action == 5)
 +			s_status = Report();
 +		if (action != 6)
@@ -485,7 +577,7 @@ index 91563ab..14fffec 100644
  Java_dev_dfd_fractal_nativeinterface_NativeEmulation_launchTitle([[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass clazz)
  {
 diff --git a/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt b/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
-index 6f02cb9..142aa73 100644
+index 6f02cb9..ab377b1 100644
 --- a/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
 +++ b/src/android/app/src/main/java/dev/dfd/fractal/emulation/menu/EmulationMenu.kt
 @@ -11,6 +11,9 @@ import androidx.activity.result.contract.ActivityResultContracts
@@ -532,7 +624,7 @@ index 6f02cb9..142aa73 100644
 +
 +    MenuSection("Memory searcher")
 +    MenuHint(status)
-+    listOf("Start", "Higher", "Lower", "Same height", "Watch next", "Stop and report").forEachIndexed { index, label ->
++    listOf("Start", "Higher", "Lower", "Same height", "Watch all", "Stop and report").forEachIndexed { index, label ->
 +        MenuActionRow(icon = FractalIcons.Layers, title = label, onClick = { run(index) }, enabled = !busy)
 +    }
 +}
